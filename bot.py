@@ -292,6 +292,7 @@ HELP = (
     "/add Название | tmp | https://…  (через бота, 10 минут)\n"
     "/edit N | Название | тип | значение\n"
     "/del N\n"
+    "/list — список всех ресурсов\n"
     "/admin — список и кнопки удаления\n"
     "/storage — статус хранилища\n"
     "/users — число пользователей бота\n"
@@ -330,6 +331,22 @@ async def admin(m: Message):
         return await m.answer("Нет прав.")
     text, kb = admin_view()
     await m.answer(text, reply_markup=kb, link_preview_options=NO_PREVIEW)
+
+
+@dp.message(Command("list"))
+async def list_cmd(m: Message):
+    if not is_admin(m):
+        return await m.answer("Нет прав.")
+    if not resources:
+        return await m.answer("Список пуст.")
+    lines = [f"{i+1}. {r['title']} — {r['type']}: {r['value']}" for i, r in enumerate(resources)]
+    chunk = ""
+    for line in lines:  # лимит Telegram — 4096 символов на сообщение
+        if len(chunk) + len(line) + 1 > 3800:
+            await m.answer(chunk, link_preview_options=NO_PREVIEW)
+            chunk = ""
+        chunk += line + "\n"
+    await m.answer(chunk, link_preview_options=NO_PREVIEW)
 
 
 @dp.message(Command("storage"))
