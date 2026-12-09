@@ -18,11 +18,11 @@ COOLDOWN = 1800  # 1 ссылка на человека на каждый рес
 
 # Админы (Telegram ID через запятую). Свой ID: команда /id
 ADMINS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
-# Приватный канал/группа, где бот — админ. Там в закреплённом сообщении
-# хранится список ресурсов (на бесплатном Render файлы стираются при перезапуске).
-STORAGE_ID = os.environ.get("STORAGE_CHAT_ID", "").strip()
-# Postgres (например Neon) для списка пользователей, которым можно делать рассылку
+# Neon Postgres: тут хранятся и список ресурсов, и пользователи для рассылки
 DB_URL = os.environ.get("DATABASE_URL", "").strip()
+# Необязательно: старый канал-хранилище. Если в Neon ещё пусто, список
+# один раз перенесётся из закреплённого сообщения этого канала.
+STORAGE_ID = os.environ.get("STORAGE_CHAT_ID", "").strip()
 
 # Стартовый список, пока в хранилище пусто. Дальше правится командами админа.
 DEFAULTS = [
@@ -33,7 +33,6 @@ DEFAULTS = [
 bot = Bot(TOKEN)
 dp = Dispatcher()
 resources: list = []
-store_msg_id = None
 tokens = {}  # token -> (url, expires_at)
 last_req = {}  # (user_id, ресурс) -> время последней выданной ссылки
 bg = set()
@@ -46,87 +45,28 @@ def spawn(coro):
     t.add_done_callback(bg.discard)
 
 
-# ---------- хранилище ----------
-storage_ready = False
-storage_state = "не проверено"
-
-
-async def save() -> bool:
-    """Пишет список в закреплённое сообщение. False — не получилось."""
-    global store_msg_id
-    if not (STORAGE_ID and storage_ready):
-        return False
-    chat = int(STORAGE_ID)
-    text = json.dumps(resources, ensure_ascii=False)
-    try:
-        if store_msg_id:
-            try:
-                await bot.edit_message_text(text, chat_id=chat, message_id=store_msg_id)
-                return True
-            except TelegramBadRequest as e:
-                if "not modified" in str(e):
-                    return True
-                logging.warning("edit failed: %s", e)
-        msg = await bot.send_message(chat, text)
-        try:
-            await bot.pin_chat_message(chat, msg.message_id, disable_notification=True)
-        except Exception:
-            try:
-                await bot.delete_message(chat, msg.message_id)
-            except Exception:
-                pass
-            raise
-        store_msg_id = msg.message_id
-        return True
-    except Exception as e:
-        logging.warning("save failed: %s", e)
-        return False
-
-
-async def load():
-    global resources, store_msg_id, storage_ready, storage_state
-    if not STORAGE_ID:
-        resources = list(DEFAULTS)
-        storage_state = "STORAGE_CHAT_ID не задан, правки не сохраняются"
-        return
-    last = None
-    for _ in range(5):
-        try:
-            pm = (await bot.get_chat(int(STORAGE_ID))).pinned_message
-            if pm and pm.text:
-                resources = json.loads(pm.text)
-                store_msg_id = pm.message_id
-                storage_ready = True
-                storage_state = f"ок, ресурсов: {len(resources)}"
-                return
-            # хранилище доступно, но данных ещё нет: первый запуск
-            resources = list(DEFAULTS)
-            storage_ready = True
-            ok = await save()
-            storage_state = ("первый запуск, список создан" if ok else
-                             "не удалось закрепить сообщение, проверьте права бота в канале")
-            return
-        except Exception as e:
-            last = e
-            await asyncio.sleep(3)
-    # Хранилище не прочиталось: список из DEFAULTS только в памяти,
-    # в хранилище ничего не пишем, чтобы не затереть сохранённое.
-    resources = list(DEFAULTS)
-    storage_ready = False
-    storage_state = f"хранилище недоступно: {last}"
-    logging.warning(storage_state)
-
-
-async def persist(m: Message):
-    if not await save():
-        await m.answer("⚠️ Не сохранилось в хранилище, после перезапуска изменения пропадут. "
-                       "Статус: /storage")
-
-
-# ---------- база пользователей (для рассылки) ----------
+# ---------- база данных (Neon Postgres) ----------
 pool = None
 db_state = "не подключена"
 mem_users = set()
+storage_ready = False
+storage_state = "не проверено"
+DB_PING = 240  # Neon усыпляет compute после 5 минут без запросов, пингуем чаще
+DB_ERRORS = (asyncpg.PostgresConnectionError, asyncpg.InterfaceError,
+             OSError, asyncio.TimeoutError)
+
+
+async def dbq(method: str, *args):
+    """Запрос с повторами: если Neon успел заснуть, первое соединение может оборваться."""
+    last = None
+    for i in range(3):
+        try:
+            return await getattr(pool, method)(*args)
+        except DB_ERRORS as e:
+            last = e
+            logging.warning("db %s, попытка %d: %s", method, i + 1, e)
+            await asyncio.sleep(1 + i * 2)
+    raise last
 
 
 async def db_init():
@@ -137,13 +77,17 @@ async def db_init():
         u = urlsplit(DB_URL)
         dsn = urlunsplit((u.scheme, u.netloc, u.path, "", ""))  # без ?sslmode=… и т.п.
         pool = await asyncpg.create_pool(
-            dsn, ssl="require", min_size=0, max_size=3,
-            statement_cache_size=0, command_timeout=30,
+            dsn, ssl="require", min_size=1, max_size=3,
+            statement_cache_size=0,  # нужно для pooled-адреса Neon (-pooler)
+            command_timeout=30, timeout=30,
+            max_inactive_connection_lifetime=0,
         )
-        await pool.execute(
-            "CREATE TABLE IF NOT EXISTS linkbot_users ("
-            "user_id BIGINT PRIMARY KEY, joined TIMESTAMPTZ DEFAULT now())"
-        )
+        await dbq("execute",
+                  "CREATE TABLE IF NOT EXISTS linkbot_users ("
+                  "user_id BIGINT PRIMARY KEY, joined TIMESTAMPTZ DEFAULT now())")
+        await dbq("execute",
+                  "CREATE TABLE IF NOT EXISTS linkbot_kv ("
+                  "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db_state = "ок"
     except Exception as e:
         pool = None
@@ -151,14 +95,98 @@ async def db_init():
         logging.warning("db init failed: %s", e)
 
 
+async def db_keepalive():
+    """Не даём Neon уснуть и переподключаемся, если база была недоступна."""
+    while True:
+        await asyncio.sleep(DB_PING)
+        if not pool:
+            continue
+        try:
+            await dbq("fetchval", "SELECT 1")
+        except Exception as e:
+            logging.warning("db ping failed: %s", e)
+            continue
+        if not storage_ready:
+            await load()
+
+
+# ---------- хранилище ресурсов (в Neon) ----------
+async def save() -> bool:
+    """Пишет список ресурсов в Neon. False — не получилось."""
+    if not (pool and storage_ready):
+        return False
+    try:
+        await dbq(
+            "execute",
+            "INSERT INTO linkbot_kv(key, value) VALUES('resources', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            json.dumps(resources, ensure_ascii=False))
+        return True
+    except Exception as e:
+        logging.warning("save failed: %s", e)
+        return False
+
+
+async def legacy_import():
+    """Разовый перенос из закреплённого сообщения старого хранилища."""
+    if not STORAGE_ID:
+        return None
+    try:
+        pm = (await bot.get_chat(int(STORAGE_ID))).pinned_message
+        if pm and pm.text:
+            return json.loads(pm.text)
+    except Exception as e:
+        logging.warning("legacy import failed: %s", e)
+    return None
+
+
+async def load():
+    global resources, storage_ready, storage_state
+    if not pool:
+        resources = list(DEFAULTS)
+        storage_ready = False
+        storage_state = "база не подключена, правки не сохраняются"
+        return
+    try:
+        raw = await dbq("fetchval", "SELECT value FROM linkbot_kv WHERE key='resources'")
+        if raw:
+            resources = json.loads(raw)
+            storage_ready = True
+            storage_state = f"Neon, ресурсов: {len(resources)}"
+            return
+        # в базе ещё пусто: первый запуск или перенос со старого хранилища
+        old = await legacy_import()
+        resources = old if old else list(DEFAULTS)
+        storage_ready = True
+        ok = await save()
+        if not ok:
+            storage_ready = False
+        storage_state = (("перенесено из старого хранилища" if old else "первый запуск, список создан")
+                         if ok else "не удалось записать в Neon")
+    except Exception as e:
+        # База не прочиталась: список только в памяти, в базу не пишем,
+        # чтобы не затереть сохранённое.
+        resources = list(DEFAULTS)
+        storage_ready = False
+        storage_state = f"база недоступна: {e}"
+        logging.warning(storage_state)
+
+
+async def persist(m: Message):
+    if not await save():
+        await m.answer("⚠️ Не сохранилось в базу, после перезапуска изменения пропадут. "
+                       "Статус: /storage")
+
+
+# ---------- пользователи для рассылки ----------
 async def add_user(uid: int):
     if uid in mem_users:
         return
     mem_users.add(uid)
     if pool:
         try:
-            await pool.execute(
-                "INSERT INTO linkbot_users(user_id) VALUES($1) ON CONFLICT DO NOTHING", uid)
+            await dbq("execute",
+                      "INSERT INTO linkbot_users(user_id) VALUES($1) ON CONFLICT DO NOTHING", uid)
         except Exception as e:
             logging.warning("add_user failed: %s", e)
 
@@ -167,7 +195,7 @@ async def remove_user(uid: int):
     mem_users.discard(uid)
     if pool:
         try:
-            await pool.execute("DELETE FROM linkbot_users WHERE user_id=$1", uid)
+            await dbq("execute", "DELETE FROM linkbot_users WHERE user_id=$1", uid)
         except Exception as e:
             logging.warning("remove_user failed: %s", e)
 
@@ -175,7 +203,7 @@ async def remove_user(uid: int):
 async def all_users() -> list:
     if pool:
         try:
-            rows = await pool.fetch("SELECT user_id FROM linkbot_users")
+            rows = await dbq("fetch", "SELECT user_id FROM linkbot_users")
             return [r["user_id"] for r in rows]
         except Exception as e:
             logging.warning("all_users failed: %s", e)
@@ -308,7 +336,7 @@ async def admin(m: Message):
 async def storage_cmd(m: Message):
     if not is_admin(m):
         return await m.answer("Нет прав.")
-    await m.answer(f"Хранилище: {storage_state}\nРесурсов в памяти: {len(resources)}")
+    await m.answer(f"Хранилище: {storage_state}\nБаза: {db_state}\nРесурсов в памяти: {len(resources)}")
 
 
 @dp.message(Command("users"))
@@ -486,6 +514,8 @@ async def main():
     spawn(keepalive())
     await db_init()
     await load()
+    if pool:
+        spawn(db_keepalive())
     for a in ADMINS:
         try:
             await bot.send_message(
